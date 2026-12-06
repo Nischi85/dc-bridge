@@ -929,6 +929,14 @@ def _select_candidates(
         # so a YEARLESS SD release is normally allowed; a yearless HD release, or
         # an SD release with a WRONG year, is rejected. require_year drops that
         # exemption (see the require_year note in the docstring above).
+        # No known year at all (Radarr year 0 and no release dates = an
+        # announced/TBA film): nothing can be verified, and no real release
+        # exists yet, so anything the hubs return is a different film - e.g.
+        # 'Road.House.2024...' for "Road House 2" (2026-12-06).
+        if kind == "movie" and not item.get("year"):
+            log.debug("poll %s: skip %r — movie has no known year yet (announced/TBA)",
+                      item_id, release_name)
+            continue
         if kind == "movie" and not release_matches_year(
             release_name, item.get("year"), tolerance=cfg.match.year_tolerance
         ):

@@ -35,6 +35,23 @@ def _is_children_genre(genres: Optional[list], want: list[str]) -> bool:
     return any(w.lower() in g for w in want)
 
 
+def _movie_year(m: dict) -> Optional[int]:
+    """The movie's year for the release year-guard. Radarr reports year 0 for an
+    announced film with no dates yet (e.g. "Road House 2", requested 2026-12-06,
+    TMDB says 2027). 0 must not reach the poller as "unknown, allow anything":
+    that let 'Road.House.2024...' through for "Road House 2". Fall back to the
+    year of the first known release date; None when there is none at all (the
+    poller then refuses to grab - no real release can exist yet)."""
+    y = m.get("year")
+    if y:
+        return int(y)
+    for k in ("inCinemas", "digitalRelease", "physicalRelease"):
+        d = m.get(k) or ""
+        if len(d) >= 4 and d[:4].isdigit() and d[:4] != "9999":
+            return int(d[:4])
+    return None
+
+
 def _movie_release_date(m: dict) -> Optional[str]:
     """Web/disc availability date (ISO UTC) — used for both the pre-release gate and
     content-age back-off. Prefer digitalRelease (when WEB scene releases appear),
@@ -374,7 +391,7 @@ async def _sync_radarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
             title=title,
             target_dir_fs=target_dir_fs,
             monitored_keys=["movie"],
-            year=m.get("year"),
+            year=_movie_year(m),
         )
         await state.set_quality_priority(
             item_id,
@@ -550,7 +567,7 @@ async def resync_one_movie(cfg: Config, state: State, mid: str) -> bool:
         named_priority = _named_profile_priority(cfg.quality.profile_name, profiles_by_name, "radarr")
         await state.add_item(
             id_=item_id, kind="movie", title=title, target_dir_fs=target_dir_fs,
-            monitored_keys=["movie"], year=m.get("year"),
+            monitored_keys=["movie"], year=_movie_year(m),
         )
         await state.set_quality_priority(
             item_id,
@@ -596,7 +613,7 @@ async def fetch_movie_item(cfg: Config, movie_id: str) -> Optional[dict]:
         named_priority = _named_profile_priority(cfg.quality.profile_name, profiles_by_name, "radarr")
     return {
         "id": f"radarr:{movie_id}", "kind": "movie", "title": m.get("title") or "?",
-        "year": m.get("year"), "target_dir_fs": target_dir_fs, "alt_titles": _alt_titles(m),
+        "year": _movie_year(m), "target_dir_fs": target_dir_fs, "alt_titles": _alt_titles(m),
         "quality_priority": named_priority if named_priority is not None
         else (profiles_by_id.get(m.get("qualityProfileId")) or []),
     }
