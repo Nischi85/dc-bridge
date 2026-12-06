@@ -19,6 +19,7 @@ from dcbridge.config import (
 )
 from dcbridge.helpers import (
     episode_keys_from_name,
+    single_season_episode_keys,
     release_matches_title,
     release_matches_year,
 )
@@ -194,15 +195,17 @@ def _release_complete_on_disk(dir_fs: Path) -> Optional[bool]:
     return False
 
 
-def _series_keys_in_queue(bundles: list[dict], title: str) -> set[str]:
+def _series_keys_in_queue(bundles: list[dict], title: str, seasonless: bool = False) -> set[str]:
     """Episode keys (SxxExx) that already have a bundle in the AirDC++ queue for
     this series — whether the bridge or the user queued them — so we neither
-    search the hub for them nor re-grab them."""
+    search the hub for them nor re-grab them. seasonless: a single-season
+    series, whose releases may be named "Title.E01"/"Title.Part.1"."""
     keys: set[str] = set()
     for b in bundles:
         name = b.get("name") or ""
         if release_matches_title(name, title, anchored=True):
-            keys.update(episode_keys_from_name(name))
+            keys.update(episode_keys_from_name(name)
+                        or (single_season_episode_keys(name) if seasonless else []))
     return keys
 
 

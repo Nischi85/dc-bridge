@@ -598,7 +598,7 @@ async def remove_finished_tv_bundles(
     for b in bundles:
         name = b.get("name") or ""
         st = b.get("status") or {}
-        eks = episode_keys_from_name(name)
+        eks = _bundle_episode_keys(cfg, item, name)
         if not (st.get("completed") and eks and release_matches_title(name, title, anchored=True)):
             continue
 
@@ -662,7 +662,7 @@ async def remove_stalled_tv_bundles(
     for b in bundles:
         name = b.get("name") or ""
         st = b.get("status") or {}
-        eks = episode_keys_from_name(name)
+        eks = _bundle_episode_keys(cfg, item, name)
         if not eks or not release_matches_title(name, title, anchored=True):
             continue
         if st.get("completed") or float(b.get("downloaded_bytes") or 0) > 0:
@@ -791,6 +791,19 @@ async def verify_tv_imports(cfg: Config, state: State, item: dict, now_ts: int) 
             )
             await trigger_arr_rescan(cfg, item_id)
     return invalidated
+
+
+def _bundle_episode_keys(cfg: Config, item: dict, name: str) -> list[str]:
+    """Episode keys an AirDC++ bundle covers. A single-season series may be
+    grabbed under season-less naming ("Girls.und.Panzer.E01..."), which
+    episode_keys_from_name can't read: without this, such a finished bundle
+    was never marked done or imported, and the series re-queued the same
+    releases every sweep (AirDC++: "File exists on the disk already", found
+    2026-10-25)."""
+    eks = episode_keys_from_name(name)
+    if not eks and _part_numbering_applies(cfg, item, item.get("monitored_keys") or []):
+        eks = single_season_episode_keys(name)
+    return eks
 
 
 def _part_numbering_applies(cfg: Config, item: dict, needed_keys) -> bool:
@@ -1501,7 +1514,7 @@ async def select_release(
                 and release_matches_year(name, item.get("year"))
         else:
             occupies_key = release_matches_title(name, title, anchored=True) \
-                and key in episode_keys_from_name(name)
+                and key in _bundle_episode_keys(cfg, item, name)
         if occupies_key and b.get("id") is not None:
             await ad.remove_bundle(b["id"], remove_finished=False)
             log.warning("select %s: removed stale bundle %r occupying %s", item_id, name, key)
@@ -1730,7 +1743,9 @@ async def _poll_item(
             # not wait out its back-off tier. Persist so it keeps draining.
             item["search_backlog"] = max(int(item.get("search_backlog") or 0), freed)
             await state.set_search_backlog(item_id, item["search_backlog"])
-        in_queue_keys = _series_keys_in_queue(tv_bundles, title)
+        in_queue_keys = _series_keys_in_queue(
+            tv_bundles, title, seasonless=_part_numbering_applies(cfg, item, wanted),
+        )
         # Still needed = wanted, minus what's already in the queue, minus what we
         # already have (completed markers / Sonarr hasFile). This is what we search
         # for and queue; removing a queued (un-finished) episode brings it back.

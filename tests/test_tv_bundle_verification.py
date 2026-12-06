@@ -148,3 +148,49 @@ def test_sfv_manifest_verifies_a_genuinely_complete_release(tmp_path):
     )
     assert suspect_count == 0
     assert len(state.completed) == 1
+
+
+# ── season-less naming (Girls und Panzer, 2026-10-25) ─────────────────────
+# A single-season series grabbed as "Title.E01..." has no SxxExx marker.
+# The finished bundle was never marked done, so the series re-queued the
+# same releases every sweep ("File exists on the disk already").
+
+from dcbridge.config import MatchCfg  # noqa: E402
+from dcbridge.util import _series_keys_in_queue  # noqa: E402
+
+PANZER = "Girls.und.Panzer.E01.1080p.BluRay.x264-WaLMaRT"
+
+
+def _panzer_item(keys=("S01E01", "S01E02", "S00E01")):
+    return {"id": "sonarr:851", "title": "Girls und Panzer",
+            "target_dir_fs": "/mnt/user/media/verified/Girls und Panzer",
+            "monitored_keys": [k for k in keys if not k.startswith("S00")],
+            "episode_air_years": {k: 2012 for k in keys}}
+
+
+def _cfg_match():
+    cfg = _cfg()
+    cfg.match = MatchCfg()
+    return cfg
+
+
+def test_finished_seasonless_bundle_of_a_single_season_series_is_marked_done():
+    ad = FakeAirDCPP([{"name": "wmt-panzer_01_1080.rar", "type": {"id": "file"}}])
+    state = FakeState()
+    asyncio.run(remove_finished_tv_bundles(ad, state, _cfg_match(), _panzer_item(), [_bundle(PANZER)]))
+    assert [c[1] for c in state.completed] == ["S01E01"]
+    assert ad.removed_bundle_ids == [42]
+
+
+def test_seasonless_bundle_of_a_multi_season_series_is_left_alone():
+    ad = FakeAirDCPP([{"name": "wmt-panzer_01_1080.rar", "type": {"id": "file"}}])
+    state = FakeState()
+    item = _panzer_item(keys=("S01E01", "S02E01"))
+    asyncio.run(remove_finished_tv_bundles(ad, state, _cfg_match(), item, [_bundle(PANZER)]))
+    assert state.completed == [] and ad.removed_bundle_ids == []
+
+
+def test_queued_seasonless_bundle_counts_as_in_queue_only_when_asked():
+    bundles = [{"name": PANZER}]
+    assert _series_keys_in_queue(bundles, "Girls und Panzer") == set()
+    assert _series_keys_in_queue(bundles, "Girls und Panzer", seasonless=True) == {"S01E01"}
