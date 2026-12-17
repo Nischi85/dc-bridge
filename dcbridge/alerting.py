@@ -117,7 +117,7 @@ async def alert_loop(app) -> None:
                 ac.rargate_status_file, ac.rargate_stuck_min_minutes * 60,
             )
             snapshot = build_alert_state(len(stale), rargate_stuck, now_ts)
-            Path(ac.alert_file).write_text(json.dumps(snapshot, indent=2))
+            await asyncio.to_thread(Path(ac.alert_file).write_text, json.dumps(snapshot, indent=2))
         except Exception:
             log.exception("alerting: check failed")
         await asyncio.sleep(ac.check_interval_seconds)

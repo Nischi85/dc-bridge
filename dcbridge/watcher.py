@@ -15,6 +15,7 @@ false and the item falls back into the bridge's normal sync/search flow on its
 own — closing the loop without a manual rescan step.
 """
 from __future__ import annotations
+import asyncio
 import logging
 import time
 from pathlib import Path
@@ -115,7 +116,7 @@ async def fs_watch_loop(app) -> None:
     if not (wc.enabled and wc.watch_root):
         return
     root = Path(wc.watch_root.rstrip("/"))
-    if not root.is_dir():
+    if not await asyncio.to_thread(root.is_dir):
         log.warning(
             "fs_watch: watch_root %s doesn't exist/isn't mounted — watcher not starting "
             "(check the container's bind mount)", root,

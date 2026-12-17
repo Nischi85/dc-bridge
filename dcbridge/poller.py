@@ -6,6 +6,8 @@ import random
 import re
 import time
 from pathlib import Path
+
+import httpx
 from typing import Any, Optional
 from fastapi import FastAPI
 log = logging.getLogger("dc_bridge")
@@ -284,6 +286,34 @@ async def handle_radarr_event(app: FastAPI, ev) -> None:
 # ── Poller ───────────────────────────────────────────────────────────────────
 
 
+# A *arr that refuses the connection is usually mid-restart (the nightly image
+# update): wait this long and try once more before calling the sync failed.
+AUTO_SYNC_RETRY_DELAY_SECONDS = 30
+
+
+async def _sync_with_retry(name: str, sync, *args) -> bool:
+    """Run one service's sync; on a connection/timeout error retry once after a
+    short wait. Returns False if it still failed. A transport error is logged as
+    one WARNING line (a restarting container is routine); anything else keeps
+    its full traceback."""
+    for attempt in (1, 2):
+        try:
+            await sync(*args)
+            return True
+        except httpx.TransportError as e:
+            if attempt == 1:
+                log.info("auto-sync: %s unreachable (%s: %s); retrying in %ss",
+                         name, type(e).__name__, e, AUTO_SYNC_RETRY_DELAY_SECONDS)
+                await asyncio.sleep(AUTO_SYNC_RETRY_DELAY_SECONDS)
+                continue
+            log.warning("auto-sync: %s still unreachable after a retry (%s: %s)",
+                        name, type(e).__name__, e)
+        except Exception:
+            log.exception("auto-sync: %s failed", name)
+            return False
+    return False
+
+
 async def auto_sync_loop(app: FastAPI) -> None:
     """Periodically re-import items from sonarr/radarr and stamp Jellyseerr
     request statuses, so new requests start getting polled without a manual
@@ -303,15 +333,9 @@ async def auto_sync_loop(app: FastAPI) -> None:
                     await auto_approve_requests(cfg, http)
                 except Exception:
                     log.exception("auto-sync: auto-approve failed")
-                try:
-                    await _sync_sonarr(cfg, state, http)
-                except Exception:
-                    log.exception("auto-sync: sonarr failed")
+                if not await _sync_with_retry("sonarr", _sync_sonarr, cfg, state, http):
                     counters.sync_errors += 1
-                try:
-                    await _sync_radarr(cfg, state, http)
-                except Exception:
-                    log.exception("auto-sync: radarr failed")
+                if not await _sync_with_retry("radarr", _sync_radarr, cfg, state, http):
                     counters.sync_errors += 1
                 if cfg.jellyseerr.url and cfg.jellyseerr.api_key:
                     try:
@@ -388,8 +412,7 @@ async def write_schedule_report(
     if not rows:
         return  # don't clobber a good snapshot with a transient/race-empty worklist
     try:
-        with open(SCHEDULE_FILE, "w") as f:
-            f.write(report + "\n")
+        await asyncio.to_thread(Path(SCHEDULE_FILE).write_text, report + "\n")
     except OSError as e:
         log.warning("could not write schedule file %s: %s", SCHEDULE_FILE, e)
 
@@ -748,7 +771,8 @@ async def verify_tv_imports(cfg: Config, state: State, item: dict, now_ts: int) 
 
     series_root = Path(item["target_dir_fs"])
     try:
-        root_ok = series_root.is_dir()
+        # Off the event loop: a hung bind mount must not stall every other task.
+        root_ok = await asyncio.to_thread(series_root.is_dir)
     except OSError:
         root_ok = False
 
@@ -1311,8 +1335,6 @@ async def list_release_candidates(
     alive) or a stale entry for this exact (item, key) already existed
     (a fresh browse supersedes an old uncommitted one)."""
     item_id = item["id"]
-    kind = item["kind"]
-    title = item["title"]
     cache_key = _candidate_cache_key(item_id, key)
 
     for stale in _purge_expired_candidate_cache_entries():

@@ -432,11 +432,9 @@ def _scene_tag_region(name: str) -> str:
     TITLE isn't matched as a tag (e.g. 'Russian.Doll.S01E01...')."""
     end = 0
     for rx in (_YEAR_RE, _SEASON_OR_EP_RE):
-        last = None
-        for last in rx.finditer(name):
-            pass  # keep only the last occurrence
-        if last:
-            end = max(end, last.end())
+        matches = list(rx.finditer(name))
+        if matches:  # only the last occurrence counts
+            end = max(end, matches[-1].end())
     return name[end:] if end else name
 
 
@@ -551,7 +549,7 @@ def tv_release_extra_words_ok(
     if mi is None:
         return True
     n = 0
-    for wt, rt in zip(want, rel):
+    for wt, rt in zip(want, rel, strict=False):  # prefix match: lengths differ
         if not _tokens_equal_loose(wt, rt, loose_trailing_s):
             break
         n += 1
@@ -580,7 +578,7 @@ def release_starts_with_title(release_name: str, title: str, loose_trailing_s: b
     if len(rel) > 1 and rel[0] in _LEADING_ARTICLES:
         rel = rel[1:]
     n = 0
-    for wt, rt in zip(want, rel):
+    for wt, rt in zip(want, rel, strict=False):  # prefix match: lengths differ
         if not _tokens_equal_loose(wt, rt, loose_trailing_s):
             break
         n += 1
@@ -618,7 +616,7 @@ def movie_title_prefix_ok(release_name: str, title: str, loose_trailing_s: bool 
     pre = rel[:yi]
     wanted_prefix = want[: len(pre)]
     return len(pre) == len(wanted_prefix) and all(
-        _tokens_equal_loose(wt, rt, loose_trailing_s) for wt, rt in zip(wanted_prefix, pre)
+        _tokens_equal_loose(wt, rt, loose_trailing_s) for wt, rt in zip(wanted_prefix, pre, strict=True)
     )
 
 
