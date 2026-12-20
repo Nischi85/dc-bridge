@@ -256,8 +256,12 @@ class State:
     async def add_failed_release(self, item_id: str, key: str, release_name: str) -> None:
         async with self._lock:
             self.conn.execute(
-                "INSERT OR IGNORE INTO failed_releases (item_id, key, release_name, failed_at)"
-                " VALUES (?,?,?,?)",
+                # Re-failing a release refreshes failed_at, so the last-resort
+                # retry of a blocklisted release (see poller
+                # _retryable_failed_releases) waits a full cooldown each time.
+                "INSERT INTO failed_releases (item_id, key, release_name, failed_at)"
+                " VALUES (?,?,?,?)"
+                " ON CONFLICT(item_id, key, release_name) DO UPDATE SET failed_at = excluded.failed_at",
                 (item_id, key, release_name, int(time.time())),
             )
             self.conn.commit()
@@ -269,6 +273,15 @@ class State:
                 (item_id, key),
             )
             return {r[0] for r in cur.fetchall()}
+
+    async def get_failed_release_times(self, item_id: str, key: str) -> dict[str, int]:
+        """release_name -> failed_at (epoch seconds) for one item/key."""
+        async with self._lock:
+            cur = self.conn.execute(
+                "SELECT release_name, failed_at FROM failed_releases WHERE item_id = ? AND key = ?",
+                (item_id, key),
+            )
+            return {r[0]: int(r[1]) for r in cur.fetchall()}
 
     async def set_tv_air(
         self, item_id: str, air_anchor: str | None, next_air: str | None

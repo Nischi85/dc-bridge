@@ -129,6 +129,10 @@ class PollerCfg(BaseModel):
     # quality preference order. It gives up after max_stall_retries removals for
     # one episode (0 disables the whole fallback).
     stall_grace_minutes: float = 30.0
+    # A 0-byte bundle whose source is still online is waiting for an upload
+    # slot, not dead. It is never treated as stalled while a sibling episode
+    # of the same series is downloading, and otherwise only after this long.
+    stall_waiting_grace_hours: float = 6.0
     max_stall_retries: int = 4
     # When the canonical title's hub search returns 0 results, retry with up to
     # this many of TMDB's alternate titles (regional/translated names a scene

@@ -665,6 +665,56 @@ async def remove_finished_tv_bundles(
     return len(suspect_ids)
 
 
+async def _retryable_failed_releases(
+    state: State, cfg: Config, item_id: str, keys, now_ts: int
+) -> set[str]:
+    """Blocklisted releases for `keys` whose block is older than the cooldown
+    (stall_waiting_grace_hours). Used only as a last resort when the hub has
+    nothing else for an episode: a hub hit means some online user shares the
+    release right now, so a release that stalled long ago is worth one more
+    try rather than leaving the episode missing forever. Re-failing refreshes
+    failed_at, so a truly unavailable release is retried at most once per
+    cooldown."""
+    cooldown = cfg.poller.stall_waiting_grace_hours * 3600
+    if cooldown <= 0:
+        return set()
+    out: set[str] = set()
+    for k in keys:
+        for name, failed_at in (await state.get_failed_release_times(item_id, k)).items():
+            if now_ts - failed_at >= cooldown:
+                out.add(name)
+    return out
+
+
+def _bundle_sources_online(b: dict) -> int:
+    """Online source count of an AirDC++ queue bundle (0 if absent/garbled)."""
+    src = b.get("sources")
+    if not isinstance(src, dict):
+        return 0
+    try:
+        return int(src.get("online") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sibling_bundle_active(cfg: Config, item: dict, bundles: list[dict], me: dict) -> bool:
+    """True if another unfinished bundle of the same item is downloading —
+    i.e. `me` is most likely waiting for that transfer's slot to free up."""
+    title = item["title"]
+    for o in bundles:
+        if o is me or o.get("id") == me.get("id"):
+            continue
+        name = o.get("name") or ""
+        if not _bundle_episode_keys(cfg, item, name) or not release_matches_title(name, title, anchored=True):
+            continue
+        st = o.get("status") or {}
+        if st.get("completed"):
+            continue
+        if float(o.get("speed") or 0) > 0 or float(o.get("downloaded_bytes") or 0) > 0:
+            return True
+    return False
+
+
 async def remove_stalled_tv_bundles(
     ad: AirDCPP, state: State, cfg: Config, item: dict, bundles: list[dict], now_ts: int
 ) -> int:
@@ -690,8 +740,22 @@ async def remove_stalled_tv_bundles(
             continue
         if st.get("completed") or float(b.get("downloaded_bytes") or 0) > 0:
             continue  # done, or actually making progress — leave it alone
-        if now_ts - int(b.get("time_added") or now_ts) < grace:
+        age = now_ts - int(b.get("time_added") or now_ts)
+        if age < grace:
             continue  # still within the grace window; sources may yet connect
+        if _bundle_sources_online(b) > 0:
+            # 0 bytes but a source is online: the sharer is there and just
+            # hasn't given us a slot yet — typically because they're already
+            # sending us a sibling episode (DC hubs allow 1-2 slots per user).
+            # Seen live 2026-12-19: The Secrets of Your Food S01E02/E03 queued
+            # with E01 from the same user were "stalled" at 30 min while E01
+            # was still downloading, blocklisted, and the only release on the
+            # hub was then excluded forever. A "File not available" source is
+            # dropped by AirDC++, so a truly dead bundle shows 0 online.
+            if _sibling_bundle_active(cfg, item, bundles, b):
+                continue  # queued behind our own running download
+            if age < cfg.poller.stall_waiting_grace_hours * 3600:
+                continue  # online but slot-starved: give it much longer
         # Give up after enough retries for any of this bundle's episodes.
         maxed = False
         for ek in eks:
@@ -1913,6 +1977,18 @@ async def _poll_item(
                         exclude_releases=exclude,
                         require_year=(title_variant == ep_short_title),
                     )
+                    if not candidates_by_key and exclude:
+                        retry = await _retryable_failed_releases(
+                            state, cfg, item_id, [ek], int(time.time()))
+                        if retry:
+                            candidates_by_key = _select_candidates(
+                                results, kind, title_variant, item, cfg, item_priority, {ek}, item_id,
+                                exclude_releases=exclude - retry,
+                                require_year=(title_variant == ep_short_title),
+                            )
+                            if candidates_by_key:
+                                log.info("poll %s: %s — only previously-stalled release(s) on the hub;"
+                                         " retrying one (blocked over the cooldown ago)", item_id, ek)
                     if candidates_by_key:
                         found_keys.add(ek)
                         if title_variant != title:
@@ -1962,6 +2038,18 @@ async def _poll_item(
                             results, kind, fb_title, item, cfg, item_priority, part_keys, item_id,
                             exclude_releases=exclude,
                         )
+                        if not candidates_by_key and exclude:
+                            retry = await _retryable_failed_releases(
+                                state, cfg, item_id, part_keys, int(time.time()))
+                            if retry:
+                                candidates_by_key = _select_candidates(
+                                    results, kind, fb_title, item, cfg, item_priority, part_keys, item_id,
+                                    exclude_releases=exclude - retry,
+                                )
+                                if candidates_by_key:
+                                    log.info("poll %s: %s — only previously-stalled release(s) on the hub;"
+                                             " retrying (blocked over the cooldown ago)",
+                                             item_id, ",".join(sorted(candidates_by_key)))
                         if candidates_by_key:
                             log.info("poll %s: %s matched via season-less naming (%r)",
                                      item_id, ",".join(sorted(candidates_by_key)), fallback)
