@@ -230,7 +230,7 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
         # mark already-downloaded ones completed, and from the monitored-but-missing
         # ones derive the air-date gate — air_anchor_utc = newest wanted episode
         # that has ALREADY aired; next_air_utc = soonest wanted episode still to
-        # air. Season 0 specials are ignored (never queued).
+        # air. Season 0 specials are ignored unless match.grab_specials is on.
         rep = await http.get(f"{url}/api/v3/episode", params={"seriesId": sid}, headers=h)
         if rep.status_code != 200:
             # Can't confirm completion OR outstanding work from a failed fetch —
@@ -248,6 +248,7 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
         next_air: str | None = None
         wanted_keys: list[str] = []  # monitored, no file, already aired (+offset)
         episode_years: dict[str, int] = {}  # ekey -> broadcast year, for the TV year guard
+        special_titles: dict[str, str] = {}  # S00 ekey -> episode title (match.grab_specials)
         now_e = int(time.time())
         offset = int(cfg.poller.air_offset_hours * 3600)
         for ep in rep.json():
@@ -259,11 +260,13 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
             air = ep.get("airDateUtc")
             if air and air[:4].isdigit():
                 episode_years[ekey] = int(air[:4])
+            if int(season) == 0 and ep.get("title"):
+                special_titles[ekey] = ep["title"]
             if ep.get("hasFile"):
                 await state.mark_completed(item_id, ekey, None, "(pre-existing)")
                 pre_completed += 1
                 continue
-            if not ep.get("monitored") or int(season) == 0:
+            if not ep.get("monitored") or not _season_wanted(cfg, season):
                 continue
             if not air:
                 # Undated (TBA) -> treat as available now (sentinel anchor).
@@ -308,6 +311,7 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
         await state.set_tv_air(item_id, air_anchor, next_air)
         await state.set_monitored_keys(item_id, wanted_keys)
         await state.set_episode_air_years(item_id, episode_years)
+        await state.set_special_titles(item_id, special_titles)
         await state.set_alt_titles(item_id, _alt_titles(s))
         await state.set_quality_priority(
             item_id,
@@ -474,6 +478,7 @@ async def resync_one_series(cfg: Config, state: State, sid: str) -> bool:
         next_air: str | None = None
         wanted_keys: list[str] = []
         episode_years: dict[str, int] = {}
+        special_titles: dict[str, str] = {}
         now_e = int(time.time())
         offset = int(cfg.poller.air_offset_hours * 3600)
         for ep in rep.json():
@@ -485,10 +490,12 @@ async def resync_one_series(cfg: Config, state: State, sid: str) -> bool:
             air = ep.get("airDateUtc")
             if air and air[:4].isdigit():
                 episode_years[ekey] = int(air[:4])
+            if int(season) == 0 and ep.get("title"):
+                special_titles[ekey] = ep["title"]
             if ep.get("hasFile"):
                 await state.mark_completed(item_id, ekey, None, "(pre-existing)")
                 continue
-            if not ep.get("monitored") or int(season) == 0:
+            if not ep.get("monitored") or not _season_wanted(cfg, season):
                 continue
             if not air:
                 if air_anchor is None:
@@ -518,6 +525,7 @@ async def resync_one_series(cfg: Config, state: State, sid: str) -> bool:
         await state.set_tv_air(item_id, air_anchor, next_air)
         await state.set_monitored_keys(item_id, wanted_keys)
         await state.set_episode_air_years(item_id, episode_years)
+        await state.set_special_titles(item_id, special_titles)
         await state.set_alt_titles(item_id, _alt_titles(s))
         await state.set_quality_priority(
             item_id,
@@ -643,10 +651,13 @@ async def fetch_series_item(cfg: Config, series_id: str) -> Optional[dict]:
         target_dir_fs = arr_to_fs(arr_path, cfg.path_translate)
 
         episode_years: dict[str, int] = {}
+        special_titles: dict[str, str] = {}
         rep = await http.get(f"{url}/api/v3/episode", params={"seriesId": series_id}, headers=h)
         if rep.status_code == 200:
             for ep in rep.json():
                 season, epnum = ep.get("seasonNumber"), ep.get("episodeNumber")
+                if season is not None and epnum is not None and int(season) == 0 and ep.get("title"):
+                    special_titles[f"S00E{int(epnum):02d}"] = ep["title"]
                 air = ep.get("airDateUtc")
                 if season is None or epnum is None or not air or not air[:4].isdigit():
                     continue
@@ -659,6 +670,7 @@ async def fetch_series_item(cfg: Config, series_id: str) -> Optional[dict]:
         "alt_titles": _alt_titles(s),
         "year": s.get("year"), "target_dir_fs": target_dir_fs,
         "episode_air_years": episode_years,
+        "special_titles": special_titles,
         "quality_priority": named_priority if named_priority is not None
         else (profiles_by_id.get(s.get("qualityProfileId")) or []),
     }
@@ -988,7 +1000,15 @@ async def sonarr_manual_import_releases(
                 pr = await http.get(f"{base}/api/v3/parse", params={"title": rel}, headers=h)
                 info = (pr.json() or {}).get("parsedEpisodeInfo") if pr.status_code == 200 else None
                 if not info or not info.get("quality"):
-                    continue
+                    # A title-named Season 0 special ("Altered.Carbon.Resleeved.2020...")
+                    # has no episode marker, so Sonarr's parser returns nothing
+                    # for the folder name — fall back to the quality its manual-
+                    # import scan read off the file, unless that's Unknown too.
+                    row_q = row.get("quality") or {}
+                    if season != 0 or ((row_q.get("quality") or {}).get("name") or "Unknown") == "Unknown":
+                        continue
+                    info = {"quality": row_q, "languages": row.get("languages") or [],
+                            "releaseGroup": row.get("releaseGroup") or ""}
                 files.append({
                     "path": row["path"],
                     "folderName": rel,
@@ -1058,9 +1078,15 @@ async def arr_has_imported(
     return None
 
 
+def _season_wanted(cfg: Config, season) -> bool:
+    """Season 0 (specials) is only ever searched with match.grab_specials on;
+    every other season always is (subject to Sonarr's own monitoring)."""
+    return int(season) != 0 or cfg.match.grab_specials
+
+
 async def sonarr_monitored_missing_keys(cfg: Config, sid: str) -> Optional[set[str]]:
     """All monitored, file-less episode keys of a series — REGARDLESS of air date
-    (season 0 specials excluded). Backs the initial probe search of a fresh
+    (season 0 specials excluded unless match.grab_specials). Backs the initial probe search of a fresh
     request: the synced monitored_keys only carry aired episodes, so a fully
     unaired series would otherwise have nothing to search for. None on any error."""
     if not cfg.sonarr.api_key or not sid.isdigit():
@@ -1079,7 +1105,7 @@ async def sonarr_monitored_missing_keys(cfg: Config, sid: str) -> Optional[set[s
             f"S{int(e.get('seasonNumber', 0)):02d}E{int(e.get('episodeNumber', 0)):02d}"
             for e in r.json()
             if e.get("monitored") and not e.get("hasFile")
-            and int(e.get("seasonNumber", 0)) != 0
+            and _season_wanted(cfg, e.get("seasonNumber", 0))
         }
     except Exception as e:
         log.warning("sonarr_monitored_missing_keys %s failed: %s", sid, e)

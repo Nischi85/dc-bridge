@@ -52,7 +52,11 @@ because it's about matching *correctly*, not taste.
 - **Directory-only search** — every hub search asks for directories only, and
   each release is queued as a whole folder; loose file hits are never used.
 - **Match preferences** (`match:`) — `grab_specials` (include Season 0
-  specials/OVAs, default off), `year_tolerance` (how far a movie's year, or a
+  specials/OVAs you monitor in Sonarr, default off; a special released under
+  its own name rather than an `S00Exx` marker — e.g.
+  `Altered.Carbon.Resleeved.2020...` for *Altered Carbon*'s S00E01 — is
+  searched and matched by its Sonarr episode title, then imported into that
+  episode), `year_tolerance` (how far a movie's year, or a
   TV release's year if it carries one, may differ from the request/episode's
   broadcast year, default ±1), `movie_release_offset_days` (wait this many
   days after a movie's release date before searching), `loose_trailing_s`

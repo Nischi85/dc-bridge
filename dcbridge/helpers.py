@@ -562,6 +562,105 @@ def tv_release_extra_words_ok(
     return True
 
 
+# Season 0 specials (match.grab_specials). A special is often released on the
+# scene under its own name instead of an S00Exx marker — e.g. the Altered
+# Carbon anime film, Sonarr's S00E01, is "Altered.Carbon.Resleeved.2020.1080p..."
+# — so it can only be recognised by the special's episode title from Sonarr.
+#
+# Special titles too generic to identify one release by name; a special
+# carrying only these words is matched by S00Exx marker alone.
+_GENERIC_SPECIAL_WORDS = frozenset({
+    "tba", "tbd", "special", "specials", "pilot", "unaired", "episode", "part",
+    "bonus", "extra", "extras", "behind", "scenes", "making", "of", "recap",
+    "preview", "trailer", "featurette", "short", "shorts", "christmas", "holiday",
+    "the", "a", "an", "and",
+})
+# The first token after a special's title in a scene name must open the tag
+# block: a year, a resolution, a source, or a common scene/language tag. Anything
+# else means the title words continue ("Show.Resleeved.Behind.The.Scenes...")
+# and the release is a different thing.
+_SPECIAL_TAIL_RE = re.compile(
+    r"(?:19|20)\d{2}|\d{3,4}p|web|webrip|webdl|hdtv|pdtv|sdtv|bluray|bdrip|brrip"
+    r"|dvdrip|dvd|uhd|hdr|internal|proper|repack|rerip|real|remastered|extended"
+    r"|multi|subbed|dubbed|swedish|danish|norwegian|finnish|nordic|custom|x264|x265"
+    r"|h264|h265|hevc|xvid"
+)
+
+
+def special_title_tokens(series_titles: list[str], episode_title: str) -> list[str]:
+    """Identifying tokens of a special's episode title, with any leading series
+    title stripped ("Altered Carbon: Resleeved" -> ["resleeved"] for the series
+    "Altered Carbon"). [] when the title is empty or too generic to identify a
+    release by ("TBA", "Special", "Behind the Scenes")."""
+    toks = _title_tokens(episode_title or "")
+    series_toks = [st for st in (_title_tokens(t) for t in series_titles if t) if st]
+    if toks in series_toks:
+        return []  # titled just like the series: nothing identifies the special
+    for st in sorted(series_toks, key=len, reverse=True):
+        if len(toks) > len(st) and toks[: len(st)] == st:
+            toks = toks[len(st):]
+            break
+    if not toks or all(t in _GENERIC_SPECIAL_WORDS or t.isdigit() for t in toks):
+        return []
+    return toks
+
+
+def special_search_title(
+    series_title: str, episode_title: str, alt_series_titles: tuple[str, ...] = (),
+) -> Optional[str]:
+    """Hub search title for a title-named special ("Altered Carbon Resleeved"),
+    or None when the special's title can't identify a release. alt_series_titles
+    are also stripped from the episode title (the canonical series title, when
+    searching under a configured extra title)."""
+    toks = special_title_tokens([series_title, *alt_series_titles], episode_title)
+    return f"{series_title} {' '.join(toks)}" if toks else None
+
+
+def special_keys_from_name(
+    release_name: str, series_title: str, special_titles: dict[str, str],
+    loose_trailing_s: bool = True, alt_series_titles: tuple[str, ...] = (),
+) -> list[str]:
+    """['S00E01'] when `release_name` is a title-named Season 0 special —
+    the full series title, then exactly the special's identifying title words
+    (see special_title_tokens), then the scene tag block (a year, resolution,
+    source...): 'Altered.Carbon.Resleeved.2020.1080p.WEB...' for the special
+    "Altered Carbon: Resleeved". [] for a release that carries an SxxExx marker
+    (read that with episode_keys_from_name), doesn't lead with the whole series
+    title, or matches no special — or matches two specials equally well, since
+    guessing could import the wrong one. `special_titles` maps episode keys to
+    Sonarr episode titles; only S00 keys are considered."""
+    if not special_titles or _EPISODE_RE.search(release_name):
+        return []
+    want = _title_tokens(series_title)
+    if not want:
+        return []
+    rel = [t for t in _TITLE_SPLIT_RE.split(to_ascii(release_name).lower()) if t]
+    if len(rel) > 1 and rel[0] in _LEADING_ARTICLES:
+        rel = rel[1:]
+    if len(rel) <= len(want) or not all(
+        _tokens_equal_loose(w, r, loose_trailing_s) for w, r in zip(want, rel, strict=False)
+    ):
+        return []
+    rest = rel[len(want):]
+    strip_titles = [series_title, *alt_series_titles]
+    best_len, best_keys = 0, []
+    for key, ep_title in special_titles.items():
+        if season_of_episode_key(key) != 0:
+            continue
+        et = special_title_tokens(strip_titles, ep_title)
+        if not et or len(rest) <= len(et):
+            continue
+        if not all(_tokens_equal_loose(e, r, loose_trailing_s) for e, r in zip(et, rest, strict=False)):
+            continue
+        if not _SPECIAL_TAIL_RE.fullmatch(rest[len(et)]):
+            continue
+        if len(et) > best_len:
+            best_len, best_keys = len(et), [key]
+        elif len(et) == best_len:
+            best_keys.append(key)
+    return best_keys if len(best_keys) == 1 else []
+
+
 def release_starts_with_title(release_name: str, title: str, loose_trailing_s: bool = True) -> bool:
     """True if the release name BEGINS with the movie title, allowing the scene
     name to abbreviate a long title (e.g. 'Johan.Falk.GSI...' for 'Johan Falk:

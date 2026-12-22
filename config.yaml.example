@@ -266,7 +266,15 @@ filters:
 # title, movie-vs-TV reject) are NOT configurable on purpose — they prevent
 # wrong-grabs; see the "What the bridge filters" section in the README.
 match:
-  grab_specials: false   # true = also grab Season 0 (S00) specials/OVAs
+  # true = also search Season 0 (S00) specials/OVAs. Only specials you monitor in
+  # Sonarr are searched (Sonarr leaves Season 0 unmonitored by default), and
+  # they're kept even when a Jellyseerr request names other seasons only. A
+  # special released under its own name instead of an S00Exx marker (e.g.
+  # "Altered.Carbon.Resleeved.2020..." for "Altered Carbon: Resleeved", S00E01)
+  # is matched by its Sonarr episode title: series title, then the special's
+  # title words, then a year or the quality tags. A too-generic title ("TBA",
+  # "Special", "Behind the Scenes") is only matched by an S00Exx marker.
+  grab_specials: false
   # A movie's year, or (when tv_year_guard is on) a TV release's year if it
   # carries one, must be within ±this of the request/episode's broadcast year.
   year_tolerance: 1      # 0 = exact

@@ -29,6 +29,8 @@ from dcbridge.helpers import (
     episode_keys_from_name,
     is_single_season,
     single_season_episode_keys,
+    special_keys_from_name,
+    special_search_title,
     has_preferred_language,
     has_unwanted_subs,
     is_adult_release,
@@ -891,7 +893,28 @@ def _bundle_episode_keys(cfg: Config, item: dict, name: str) -> list[str]:
     eks = episode_keys_from_name(name)
     if not eks and _part_numbering_applies(cfg, item, item.get("monitored_keys") or []):
         eks = single_season_episode_keys(name)
+    if not eks:
+        eks = _special_keys(cfg, item, name)
     return eks
+
+
+def _special_keys(cfg: Config, item: dict, name: str, title: Optional[str] = None) -> list[str]:
+    """The Season 0 special a title-named release is (match.grab_specials) —
+    "Altered.Carbon.Resleeved.2020..." -> ['S00E01'] — via the special titles
+    Sonarr sync stored. [] with grab_specials off, for a release carrying an
+    SxxExx marker, or when nothing matches. `title` is the series title the
+    release was searched under (an alternate title, say); defaults to the
+    canonical one."""
+    if not cfg.match.grab_specials:
+        return []
+    special_titles = item.get("special_titles") or {}
+    if not special_titles:
+        return []
+    canonical = item.get("title") or ""
+    return special_keys_from_name(
+        name, title or canonical, special_titles, cfg.match.loose_trailing_s,
+        alt_series_titles=(canonical,) if title and title != canonical else (),
+    )
 
 
 def _part_numbering_applies(cfg: Config, item: dict, needed_keys) -> bool:
@@ -1067,6 +1090,10 @@ def _select_candidates(
             ):
                 eks = single_season_episode_keys(release_name)
             if not eks:
+                # A special released under its own name, no S00Exx marker
+                # ("Altered.Carbon.Resleeved.2020..."). Only with grab_specials.
+                eks = _special_keys(cfg, item, release_name, title)
+            if not eks:
                 continue
             for ek in eks:
                 # Skip Season 0 specials (S00Exx) unless match.grab_specials is set.
@@ -1178,7 +1205,7 @@ async def _queue_candidates(
     return queued
 
 
-def _scope_to_requested_seasons(keys: set[str], item: dict) -> set[str]:
+def _scope_to_requested_seasons(keys: set[str], item: dict, cfg: Optional[Config] = None) -> set[str]:
     """Restrict episode keys to item['requested_seasons'] (the season(s) an
     active Jellyseerr request actually asked for), when known. A series can
     have Sonarr-monitored seasons well beyond what was ever requested — e.g.
@@ -1186,11 +1213,17 @@ def _scope_to_requested_seasons(keys: set[str], item: dict) -> set[str]:
     without this, the drain-everything-monitored/oldest-first search would grab
     all of it, not just the requested season. No-op when requested_seasons is
     unset (Jellyseerr integration off, or not yet synced) — same fail-open as
-    the rest of the Jellyseerr-gated behavior."""
+    the rest of the Jellyseerr-gated behavior.
+
+    With match.grab_specials on, Season 0 is always kept: Jellyseerr normally
+    can't request specials at all, so a monitored special only got into the
+    wanted set because someone monitored it in Sonarr on purpose."""
     seasons = item.get("requested_seasons")
     if not seasons:
         return keys
     want = set(seasons)
+    if cfg is not None and cfg.match.grab_specials:
+        want.add(0)
     return {k for k in keys if season_of_episode_key(k) in want}
 
 
@@ -1363,6 +1396,26 @@ async def _search_listing_variant(
     groups = _select_candidates(
         results, item["kind"], title_variant, item, cfg, item_priority, {key}, item["id"],
     ).get(key, [])
+    sp_title = (
+        special_search_title(title_variant, (item.get("special_titles") or {}).get(key) or "",
+                             (item.get("title") or "",))
+        if item["kind"] == "tv" and cfg.match.grab_specials and season_of_episode_key(key) == 0
+        else None
+    )
+    if not groups and sp_title:
+        # Title-named Season 0 special — see the same fallback in poll_item.
+        try:
+            await ad.delete_instance(iid)
+        except Exception:
+            log.debug("delete_instance %s failed (ignored)", iid)
+        iid, results = await ad.search_release_candidates(
+            loosen_hyphens_for_search(sanitize_for_dc_search(sp_title)), wait,
+        )
+        if iid is None:
+            return None, 0, []
+        groups = _select_candidates(
+            results, item["kind"], title_variant, item, cfg, item_priority, {key}, item["id"],
+        ).get(key, [])
     if not groups and item["kind"] == "tv" and _part_numbering_applies(cfg, item, {key}):
         # Miniseries "Part N" / bare "EN" naming — see the same fallback in poll_item.
         for fallback in _single_season_fallback_queries(title_query, key):
@@ -1839,6 +1892,7 @@ async def _poll_item(
             await state.set_search_backlog(item_id, item["search_backlog"])
         in_queue_keys = _series_keys_in_queue(
             tv_bundles, title, seasonless=_part_numbering_applies(cfg, item, wanted),
+            special_key_fn=lambda n: _special_keys(cfg, item, n),
         )
         # Still needed = wanted, minus what's already in the queue, minus what we
         # already have (completed markers / Sonarr hasFile). This is what we search
@@ -1849,7 +1903,7 @@ async def _poll_item(
         done = set() if cfg.poller.refetch_deleted else {
             k for k, _, _ in await state.get_completed_keys(item_id)
         }
-        needed_keys = _scope_to_requested_seasons(wanted - in_queue_keys - done, item)
+        needed_keys = _scope_to_requested_seasons(wanted - in_queue_keys - done, item, cfg)
 
     now_ts = int(time.time())
 
@@ -1881,7 +1935,7 @@ async def _poll_item(
             sid = item_id.partition(":")[2]
             live = await sonarr_monitored_missing_keys(cfg, sid)
             if live:
-                needed_keys = _scope_to_requested_seasons(live - in_queue_keys - done, item)
+                needed_keys = _scope_to_requested_seasons(live - in_queue_keys - done, item, cfg)
                 log.info("poll %s: initial search across %d monitored episode(s) (incl. unaired)",
                          item_id, len(needed_keys))
         if not needed_keys:
@@ -2011,6 +2065,54 @@ async def _poll_item(
                     await asyncio.sleep(cfg.poller.tv_search_gap_seconds)
             if idx < len(batch) - 1:
                 await asyncio.sleep(cfg.poller.tv_search_gap_seconds)
+        # Season 0 specials released under their own name never match an
+        # "<title> S00Exx" query: search "<title> <special title>" instead
+        # ("Altered Carbon Resleeved"), under the canonical title and any
+        # configured extra titles.
+        special_titles = item.get("special_titles") or {}
+        for ek in sorted(set(batch) - found_keys):
+            if not cfg.match.grab_specials or season_of_episode_key(ek) != 0:
+                continue
+            exclude = await state.get_failed_releases(item_id, ek)
+            for sp_series in _extra_search_titles(cfg, item) + [title]:
+                sp_title = special_search_title(sp_series, special_titles.get(ek) or "", (title,))
+                if not sp_title:
+                    continue
+                await asyncio.sleep(cfg.poller.tv_search_gap_seconds)
+                sp_iid, results = await ad.search_release_candidates(
+                    loosen_hyphens_for_search(sanitize_for_dc_search(sp_title)),
+                    cfg.poller.tv_search_settle_seconds,
+                )
+                if sp_iid is None:
+                    continue
+                try:
+                    total_results += len(results)
+                    candidates_by_key = _select_candidates(
+                        results, kind, sp_series, item, cfg, item_priority, {ek}, item_id,
+                        exclude_releases=exclude,
+                    )
+                    if not candidates_by_key and exclude:
+                        retry = await _retryable_failed_releases(
+                            state, cfg, item_id, [ek], int(time.time()))
+                        if retry:
+                            candidates_by_key = _select_candidates(
+                                results, kind, sp_series, item, cfg, item_priority, {ek}, item_id,
+                                exclude_releases=exclude - retry,
+                            )
+                    if candidates_by_key:
+                        found_keys.add(ek)
+                        log.info("poll %s: special %s matched by its title (%r)", item_id, ek, sp_title)
+                        queued += await _queue_candidates(
+                            ad, state, cfg, sp_iid, kind, item_id,
+                            candidates_by_key, in_queue_keys, target_base_smb, item_priority,
+                            lang_priority,
+                        )
+                        break
+                finally:
+                    try:
+                        await ad.delete_instance(sp_iid)
+                    except Exception:
+                        log.debug("delete_instance %s failed (ignored)", sp_iid)
         part_keys = set(batch) - found_keys
         if part_keys and _part_numbering_applies(cfg, item, needed_keys):
             # Miniseries named "Title.Part1..." / "Title.E01..." never match an

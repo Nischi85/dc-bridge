@@ -72,6 +72,7 @@ class State:
             ("last_synced_at",      "ALTER TABLE tracked_items ADD COLUMN last_synced_at INTEGER"),
             ("drain_misses",        "ALTER TABLE tracked_items ADD COLUMN drain_misses INTEGER"),
             ("search_misses",       "ALTER TABLE tracked_items ADD COLUMN search_misses INTEGER"),
+            ("special_titles",      "ALTER TABLE tracked_items ADD COLUMN special_titles TEXT"),
         ]:
             if name not in cols:
                 self.conn.execute(ddl)
@@ -121,7 +122,7 @@ class State:
         " request_created_at, last_searched_at, year, air_anchor_utc, next_air_utc,"
         " jellyseerr_media_id, quality_priority, release_date_utc, search_backlog,"
         " requested_seasons, alt_titles, episode_air_years, last_synced_at,"
-        " drain_misses, search_misses"
+        " drain_misses, search_misses, special_titles"
     )
 
     @staticmethod
@@ -148,6 +149,7 @@ class State:
             "last_synced_at": r[18],
             "drain_misses": r[19] or 0,
             "search_misses": r[20] or 0,
+            "special_titles": json.loads(r[21]) if r[21] else {},
         }
 
     async def list_items(self) -> list[dict]:
@@ -453,6 +455,19 @@ class State:
             self._update_if_changed(
                 "UPDATE tracked_items SET episode_air_years = ?"
                 " WHERE id = ? AND episode_air_years IS NOT ?",
+                (v, item_id, v),
+            )
+
+    async def set_special_titles(self, item_id: str, titles: dict[str, str]) -> None:
+        """Store a series' Season 0 episode titles ({"S00E01": "Resleeved", ...})
+        from Sonarr sync. match.grab_specials uses them to recognise a special
+        released under its own name instead of an S00Exx marker
+        (helpers.special_keys_from_name) and to search the hub for it."""
+        async with self._lock:
+            v = json.dumps(titles or {}, sort_keys=True)
+            self._update_if_changed(
+                "UPDATE tracked_items SET special_titles = ?"
+                " WHERE id = ? AND special_titles IS NOT ?",
                 (v, item_id, v),
             )
 

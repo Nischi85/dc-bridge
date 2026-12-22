@@ -276,7 +276,10 @@ class MatchCfg(BaseModel):
     anchored TV title, movie-vs-TV reject) are deliberately NOT configurable —
     they encode correctness, not taste, and loosening them re-opens wrong-grab
     bugs. The knobs here have a legitimate spread of user preference."""
-    grab_specials: bool = False   # True = also grab Season 0 (S00) specials/OVAs
+    # True = also search Season 0 (S00) specials/OVAs that are monitored in
+    # Sonarr, incl. ones released under their own name with no S00Exx marker
+    # ("Altered.Carbon.Resleeved.2020..."), matched by Sonarr's episode title.
+    grab_specials: bool = False
     # A movie's year, or (when tv_year_guard is on) a TV release's year if it
     # carries one, must be within ±this of the request/episode's broadcast year.
     year_tolerance: int = 1

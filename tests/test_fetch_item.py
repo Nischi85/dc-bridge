@@ -130,6 +130,8 @@ def test_fetch_series_item_works_even_when_fully_downloaded(monkeypatch):
         "/api/v3/episode": [
             {"seasonNumber": 1, "episodeNumber": 1, "airDateUtc": "2020-01-02T00:00:00Z", "hasFile": True},
             {"seasonNumber": 1, "episodeNumber": 2, "airDateUtc": "2020-01-09T00:00:00Z", "hasFile": True},
+            {"seasonNumber": 0, "episodeNumber": 1, "airDateUtc": "2020-03-19T00:00:00Z",
+             "hasFile": False, "title": "Some Show: The Movie"},
         ],
         "/api/v3/qualityprofile": [],
     })
@@ -138,7 +140,8 @@ def test_fetch_series_item_works_even_when_fully_downloaded(monkeypatch):
     assert item == {
         "id": "sonarr:9", "kind": "tv", "title": "Some Show", "year": 2020,
         "target_dir_fs": "/share/TV.Series/Some.Show",
-        "episode_air_years": {"S01E01": 2020, "S01E02": 2020},
+        "episode_air_years": {"S01E01": 2020, "S01E02": 2020, "S00E01": 2020},
+        "special_titles": {"S00E01": "Some Show: The Movie"},
         "quality_priority": [], "alt_titles": [],
     }
 
