@@ -266,7 +266,14 @@ filters:
 # title, movie-vs-TV reject) are NOT configurable on purpose — they prevent
 # wrong-grabs; see the "What the bridge filters" section in the README.
 match:
-  grab_specials: false   # true = also grab Season 0 (S00) specials/OVAs
+  # A Season 0 special is grabbed when monitored in Sonarr while the series has
+  # an active Jellyseerr request (e.g. its Specials season). With
+  # specials_with_season, requesting a season also monitors the specials that
+  # belong to it (by air date); those are searched until found, even after the
+  # season's request completes. _since limits that to requests
+  # created on/after a date, so enabling it doesn't backfill the whole library.
+  specials_with_season: true
+  specials_with_season_since: ""   # e.g. "2026-12-22"
   # A movie's year, or (when tv_year_guard is on) a TV release's year if it
   # carries one, must be within ±this of the request/episode's broadcast year.
   year_tolerance: 1      # 0 = exact

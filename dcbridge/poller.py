@@ -21,6 +21,8 @@ from dcbridge.metrics import (
     counters,
 )
 from dcbridge.helpers import (
+    special_release_matches,
+    special_search_words,
     _SEASON_OR_EP_RE,
     _YEAR_RE,
     _fmt_dur,
@@ -449,6 +451,13 @@ async def poller_loop(app: FastAPI) -> None:
                 # Files deleted after fulfilment stay excluded (completion is not
                 # 'complete'), preserving refetch_deleted=false semantics.
                 kept_ids = {it["id"] for it in kept}
+                # Season-linked specials outlive their request too: the season can
+                # be fully available (request done) before its special is found.
+                for it in items:
+                    if it["id"] not in kept_ids and it["kind"] == "tv" \
+                            and await _pending_linked_specials(state, it):
+                        kept.append(it)
+                        kept_ids.add(it["id"])
                 for it in items:
                     if it["id"] in kept_ids or it["kind"] != "movie":
                         continue
@@ -891,7 +900,29 @@ def _bundle_episode_keys(cfg: Config, item: dict, name: str) -> list[str]:
     eks = episode_keys_from_name(name)
     if not eks and _part_numbering_applies(cfg, item, item.get("monitored_keys") or []):
         eks = single_season_episode_keys(name)
+    if not eks:
+        # A Season 0 special grabbed under its title (see _select_candidates).
+        eks = [
+            k for k, st in (item.get("special_titles") or {}).items()
+            if special_release_matches(name, item.get("title") or "", st)
+        ]
     return eks
+
+
+def _special_keys_in_queue(bundles: list[dict], item: dict) -> set[str]:
+    """Season 0 keys already in the AirDC++ queue under a title-named release,
+    which _series_keys_in_queue (SxxExx names only) can't see."""
+    titles = item.get("special_titles") or {}
+    if not titles:
+        return set()
+    title = item.get("title") or ""
+    keys: set[str] = set()
+    for b in bundles:
+        name = b.get("name") or ""
+        if episode_keys_from_name(name):
+            continue
+        keys.update(k for k, st in titles.items() if special_release_matches(name, title, st))
+    return keys
 
 
 def _part_numbering_applies(cfg: Config, item: dict, needed_keys) -> bool:
@@ -1067,12 +1098,15 @@ def _select_candidates(
             ):
                 eks = single_season_episode_keys(release_name)
             if not eks:
+                # A wanted Season 0 special named by title rather than S00Exx
+                # ('Altered.Carbon.Resleeved.2020.720p...' for S00E02).
+                eks = [
+                    k for k, st in (item.get("special_titles") or {}).items()
+                    if k in needed_keys and special_release_matches(release_name, title, st)
+                ]
+            if not eks:
                 continue
             for ek in eks:
-                # Skip Season 0 specials (S00Exx) unless match.grab_specials is set.
-                if ek.upper().startswith("S00") and not cfg.match.grab_specials:
-                    log.debug("poll %s: skip %r — season 0 special", item_id, release_name)
-                    continue
                 # Only queue still-needed episodes (wanted, not already queued,
                 # not already downloaded) — never re-grab one we have or one
                 # that's already downloading.
@@ -1178,6 +1212,14 @@ async def _queue_candidates(
     return queued
 
 
+async def _pending_linked_specials(state: State, item: dict) -> set[str]:
+    """Season-linked specials (state.linked_specials) still wanted for an item."""
+    wanted = set(item.get("monitored_keys") or [])
+    if not wanted:
+        return set()
+    return await state.get_linked_specials(str(item["id"])) & wanted
+
+
 def _scope_to_requested_seasons(keys: set[str], item: dict) -> set[str]:
     """Restrict episode keys to item['requested_seasons'] (the season(s) an
     active Jellyseerr request actually asked for), when known. A series can
@@ -1187,11 +1229,16 @@ def _scope_to_requested_seasons(keys: set[str], item: dict) -> set[str]:
     all of it, not just the requested season. No-op when requested_seasons is
     unset (Jellyseerr integration off, or not yet synced) — same fail-open as
     the rest of the Jellyseerr-gated behavior."""
+    only = item.get("only_keys")
+    if only is not None:
+        return keys & set(only)
     seasons = item.get("requested_seasons")
     if not seasons:
         return keys
     want = set(seasons)
-    return {k for k in keys if season_of_episode_key(k) in want}
+    # Season 0 specials are only wanted when monitored, i.e. explicitly asked
+    # for (Specials season, a season-linked special, or by hand), so they stay.
+    return {k for k in keys if season_of_episode_key(k) in want or season_of_episode_key(k) == 0}
 
 
 # "Check other releases" candidate cache — one browse-then-pick session per
@@ -1800,12 +1847,19 @@ async def _poll_item(
     if cfg.jellyseerr.url and cfg.jellyseerr.api_key:
         rs = item.get("request_status")
         if rs not in cfg.jellyseerr.active_statuses:
-            log.debug(
-                "poll %s: request_status=%r not in active list, skipping",
-                item_id,
-                rs,
-            )
-            return False
+            pending = await _pending_linked_specials(state, item) if kind == "tv" else set()
+            if not pending:
+                log.debug(
+                    "poll %s: request_status=%r not in active list, skipping",
+                    item_id,
+                    rs,
+                )
+                return False
+            # No active request, but specials the bridge linked to a requested
+            # season are still missing: search for those, and only those.
+            item = {**item, "only_keys": sorted(pending)}
+            log.info("poll %s: no active request — searching season-linked special(s) %s",
+                     item_id, ",".join(sorted(pending)))
 
     # The AirDC++ queue is global, so the poller sweep fetches it once and shares
     # the snapshot across every item via `bundles`. Fall back to a direct fetch
@@ -1840,6 +1894,7 @@ async def _poll_item(
         in_queue_keys = _series_keys_in_queue(
             tv_bundles, title, seasonless=_part_numbering_applies(cfg, item, wanted),
         )
+        in_queue_keys |= _special_keys_in_queue(tv_bundles, item)
         # Still needed = wanted, minus what's already in the queue, minus what we
         # already have (completed markers / Sonarr hasFile). This is what we search
         # for and queue; removing a queued (un-finished) episode brings it back.
@@ -2009,6 +2064,34 @@ async def _poll_item(
                 # next episode) so AirDC++'s throttle doesn't drop it.
                 if vi < len(ep_title_variants) - 1:
                     await asyncio.sleep(cfg.poller.tv_search_gap_seconds)
+            # A special is usually released under its title, not S00Exx: one
+            # more search, "<series> <special's distinctive words>".
+            words = special_search_words(title, (item.get("special_titles") or {}).get(ek, ""))
+            if ek not in found_keys and season_of_episode_key(ek) == 0 and words:
+                await asyncio.sleep(cfg.poller.tv_search_gap_seconds)
+                sp_iid, results = await ad.search_release_candidates(
+                    f"{query} {sanitize_for_dc_search(words)}", cfg.poller.tv_search_settle_seconds,
+                )
+                if sp_iid is not None:
+                    try:
+                        total_results += len(results)
+                        candidates_by_key = _select_candidates(
+                            results, kind, title, item, cfg, item_priority, {ek}, item_id,
+                            exclude_releases=exclude,
+                        )
+                        if candidates_by_key:
+                            found_keys.add(ek)
+                            log.info("poll %s: special %s matched by title (%r)", item_id, ek, words)
+                            queued += await _queue_candidates(
+                                ad, state, cfg, sp_iid, kind, item_id,
+                                candidates_by_key, in_queue_keys, target_base_smb, item_priority,
+                                lang_priority,
+                            )
+                    finally:
+                        try:
+                            await ad.delete_instance(sp_iid)
+                        except Exception:
+                            log.debug("delete_instance %s failed (ignored)", sp_iid)
             if idx < len(batch) - 1:
                 await asyncio.sleep(cfg.poller.tv_search_gap_seconds)
         part_keys = set(batch) - found_keys

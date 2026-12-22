@@ -276,7 +276,18 @@ class MatchCfg(BaseModel):
     anchored TV title, movie-vs-TV reject) are deliberately NOT configurable —
     they encode correctness, not taste, and loosening them re-opens wrong-grab
     bugs. The knobs here have a legitimate spread of user preference."""
-    grab_specials: bool = False   # True = also grab Season 0 (S00) specials/OVAs
+    # Deprecated, no effect: a Season 0 special is grabbed when it is monitored
+    # in Sonarr and either the series has an active Jellyseerr request (e.g. its
+    # Specials season) or the bridge linked it to a requested season (below;
+    # those are searched even after the request completes). Kept so old configs load.
+    grab_specials: bool = False
+    # Requesting a season in Jellyseerr also monitors (and so grabs) the Season 0
+    # specials that belong to it, by Sonarr's placement fields or air date
+    # (helpers.special_season_for). Only requests created on/after
+    # specials_with_season_since (YYYY-MM-DD; empty = every active request), so
+    # turning this on doesn't backfill specials for the whole existing library.
+    specials_with_season: bool = True
+    specials_with_season_since: str = ""
     # A movie's year, or (when tv_year_guard is on) a TV release's year if it
     # carries one, must be within ±this of the request/episode's broadcast year.
     year_tolerance: int = 1

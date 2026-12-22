@@ -943,3 +943,86 @@ def score_result(
     return lang + (len(res) - rank) * _TIER + repack + mb
 
 
+
+
+# --- Season 0 specials --------------------------------------------------------
+
+# Words that carry no identity in a special's title ("The History of ...").
+_SPECIAL_STOPWORDS = frozenset(
+    {"the", "a", "an", "of", "and", "in", "on", "at", "to", "for", "with", "part", "special"}
+)
+_SEASON_PACK_RE = re.compile(r"\bS\d{1,2}(?:E\d{1,3})?\b|\bseason\b", re.IGNORECASE)
+
+
+def special_distinct_tokens(series_title: str, special_title: str) -> list[str]:
+    """The words that identify a special within its series: the special's own
+    title minus the series title and filler words. "Altered Carbon: Resleeved"
+    -> ["resleeved"]; "The History of Immortality" -> ["history", "immortality"].
+    Empty when nothing distinctive is left (then the special can't be matched
+    by name safely)."""
+    series = set(_title_tokens(series_title))
+    out: list[str] = []
+    for t in _title_tokens(special_title):
+        if t in series or t in _SPECIAL_STOPWORDS or t in out:
+            continue
+        out.append(t)
+    return out
+
+
+def special_release_matches(release_name: str, series_title: str, special_title: str) -> bool:
+    """True if a release with no SxxExx marker is this series' special, named by
+    title the way scene releases name specials ('Altered.Carbon.Resleeved.2020.
+    720p.WEB.X264-AMRAP' for S00E02 "Altered Carbon: Resleeved"). The release
+    must lead with the series title, carry no season/episode marker, and contain
+    every distinctive word of the special's title."""
+    if _SEASON_PACK_RE.search(release_name):
+        return False
+    want = special_distinct_tokens(series_title, special_title)
+    if not want or not release_matches_title(release_name, series_title, anchored=True):
+        return False
+    rel = {t for t in _TITLE_SPLIT_RE.split(to_ascii(release_name).lower()) if t}
+    return all(t in rel for t in want)
+
+
+def special_search_words(series_title: str, special_title: str) -> str:
+    """Hub query suffix for a special: its distinctive words, space-joined."""
+    return " ".join(special_distinct_tokens(series_title, special_title))
+
+
+def special_season_for(
+    episode: dict, season_starts: dict[int, str], window_days: int = 30
+) -> int | None:
+    """Which regular season a Season 0 special belongs to.
+
+    Uses Sonarr's placement fields when set (airsAfterSeasonNumber,
+    airsBeforeSeasonNumber), otherwise the air date: the latest season that
+    started no later than `window_days` after the special aired. That links a
+    behind-the-scenes special aired just before a season's premiere to that
+    season, and a film released between seasons to the season before it.
+    Altered Carbon: "The History of Immortality" (2018-01-31, two days before
+    S1) -> 1; "Resleeved" (2020-03-19, three weeks after S2 began) -> 2.
+    season_starts maps season number -> first air date (YYYY-MM-DD...)."""
+    after = episode.get("airsAfterSeasonNumber")
+    if isinstance(after, int) and after > 0:
+        return after
+    before = episode.get("airsBeforeSeasonNumber")
+    if isinstance(before, int) and before > 0:
+        if episode.get("airsBeforeEpisodeNumber"):
+            return before
+        return before - 1 if before > 1 else 1
+    air = (episode.get("airDate") or episode.get("airDateUtc") or "")[:10]
+    if not air or not season_starts:
+        return None
+    try:
+        air_d = datetime.strptime(air, "%Y-%m-%d")
+    except ValueError:
+        return None
+    best: int | None = None
+    for season, start in season_starts.items():
+        try:
+            start_d = datetime.strptime(start[:10], "%Y-%m-%d")
+        except ValueError:
+            continue
+        if (start_d - air_d).days <= window_days and (best is None or season > best):
+            best = season
+    return best

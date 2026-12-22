@@ -139,6 +139,7 @@ def test_fetch_series_item_works_even_when_fully_downloaded(monkeypatch):
         "id": "sonarr:9", "kind": "tv", "title": "Some Show", "year": 2020,
         "target_dir_fs": "/share/TV.Series/Some.Show",
         "episode_air_years": {"S01E01": 2020, "S01E02": 2020},
+        "special_titles": {},
         "quality_priority": [], "alt_titles": [],
     }
 

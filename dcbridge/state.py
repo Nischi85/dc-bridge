@@ -37,6 +37,16 @@ CREATE TABLE IF NOT EXISTS completed (
 -- available") and got removed. Excluded from future candidate selection so the
 -- retry picks a different release — and, once a quality's releases are exhausted,
 -- the next resolution in the preference order.
+-- Season 0 specials the bridge monitored in Sonarr because a requested season
+-- links to them (match.specials_with_season). Each is linked once, so a special
+-- the user unmonitors afterwards stays unmonitored.
+CREATE TABLE IF NOT EXISTS linked_specials (
+    item_id         TEXT NOT NULL,
+    key             TEXT NOT NULL,       -- "S00E02"
+    linked_at       INTEGER NOT NULL,
+    PRIMARY KEY(item_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS failed_releases (
     item_id         TEXT NOT NULL,
     key             TEXT NOT NULL,       -- "S03E04" or "movie"
@@ -72,6 +82,7 @@ class State:
             ("last_synced_at",      "ALTER TABLE tracked_items ADD COLUMN last_synced_at INTEGER"),
             ("drain_misses",        "ALTER TABLE tracked_items ADD COLUMN drain_misses INTEGER"),
             ("search_misses",       "ALTER TABLE tracked_items ADD COLUMN search_misses INTEGER"),
+            ("special_titles",      "ALTER TABLE tracked_items ADD COLUMN special_titles TEXT"),
         ]:
             if name not in cols:
                 self.conn.execute(ddl)
@@ -121,7 +132,7 @@ class State:
         " request_created_at, last_searched_at, year, air_anchor_utc, next_air_utc,"
         " jellyseerr_media_id, quality_priority, release_date_utc, search_backlog,"
         " requested_seasons, alt_titles, episode_air_years, last_synced_at,"
-        " drain_misses, search_misses"
+        " drain_misses, search_misses, special_titles"
     )
 
     @staticmethod
@@ -148,6 +159,7 @@ class State:
             "last_synced_at": r[18],
             "drain_misses": r[19] or 0,
             "search_misses": r[20] or 0,
+            "special_titles": json.loads(r[21]) if r[21] else {},
         }
 
     async def list_items(self) -> list[dict]:
@@ -455,6 +467,34 @@ class State:
                 " WHERE id = ? AND episode_air_years IS NOT ?",
                 (v, item_id, v),
             )
+
+    async def set_special_titles(self, item_id: str, titles: dict[str, str]) -> None:
+        """Store each wanted Season 0 special's title ({"S00E02": "Resleeved"}),
+        used to search for and recognise specials that scene releases name by
+        title instead of S00Exx."""
+        async with self._lock:
+            v = json.dumps(titles or {})
+            self._update_if_changed(
+                "UPDATE tracked_items SET special_titles = ?"
+                " WHERE id = ? AND special_titles IS NOT ?",
+                (v, item_id, v),
+            )
+
+    async def get_linked_specials(self, item_id: str) -> set[str]:
+        async with self._lock:
+            cur = self.conn.execute(
+                "SELECT key FROM linked_specials WHERE item_id = ?", (item_id,)
+            )
+            return {r[0] for r in cur.fetchall()}
+
+    async def add_linked_specials(self, item_id: str, keys: list[str]) -> None:
+        async with self._lock:
+            now = int(time.time())
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO linked_specials (item_id, key, linked_at) VALUES (?,?,?)",
+                [(item_id, k, now) for k in keys],
+            )
+            self.conn.commit()
 
     async def grab_counts_since(self, since_ts: int) -> dict[str, int]:
         """Completed keys queued at or after since_ts, grouped by kind (joins

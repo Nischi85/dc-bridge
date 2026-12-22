@@ -2,7 +2,7 @@
 from __future__ import annotations
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 import httpx
@@ -12,6 +12,7 @@ from dcbridge.config import (
     Config,
 )
 from dcbridge.helpers import (
+    special_season_for,
     _EPOCH_ISO,
     _fetch_quality_profiles,
     _iso_to_epoch,
@@ -248,6 +249,7 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
         next_air: str | None = None
         wanted_keys: list[str] = []  # monitored, no file, already aired (+offset)
         episode_years: dict[str, int] = {}  # ekey -> broadcast year, for the TV year guard
+        special_titles: dict[str, str] = {}  # wanted S00 key -> special's title
         now_e = int(time.time())
         offset = int(cfg.poller.air_offset_hours * 3600)
         for ep in rep.json():
@@ -263,8 +265,14 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
                 await state.mark_completed(item_id, ekey, None, "(pre-existing)")
                 pre_completed += 1
                 continue
-            if not ep.get("monitored") or int(season) == 0:
+            if not ep.get("monitored"):
                 continue
+            # A monitored Season 0 special is wanted: Sonarr leaves specials
+            # unmonitored unless someone asked for them (Jellyseerr's Specials
+            # season, a season-linked special, or by hand). Keep its title —
+            # scene releases usually name a special by title, not S00Exx.
+            if int(season) == 0:
+                special_titles[ekey] = ep.get("title") or ""
             if not air:
                 # Undated (TBA) -> treat as available now (sentinel anchor).
                 if air_anchor is None:
@@ -308,6 +316,7 @@ async def _sync_sonarr(cfg: Config, state: State, http: httpx.AsyncClient) -> di
         await state.set_tv_air(item_id, air_anchor, next_air)
         await state.set_monitored_keys(item_id, wanted_keys)
         await state.set_episode_air_years(item_id, episode_years)
+        await state.set_special_titles(item_id, special_titles)
         await state.set_alt_titles(item_id, _alt_titles(s))
         await state.set_quality_priority(
             item_id,
@@ -474,6 +483,7 @@ async def resync_one_series(cfg: Config, state: State, sid: str) -> bool:
         next_air: str | None = None
         wanted_keys: list[str] = []
         episode_years: dict[str, int] = {}
+        special_titles: dict[str, str] = {}
         now_e = int(time.time())
         offset = int(cfg.poller.air_offset_hours * 3600)
         for ep in rep.json():
@@ -488,8 +498,14 @@ async def resync_one_series(cfg: Config, state: State, sid: str) -> bool:
             if ep.get("hasFile"):
                 await state.mark_completed(item_id, ekey, None, "(pre-existing)")
                 continue
-            if not ep.get("monitored") or int(season) == 0:
+            if not ep.get("monitored"):
                 continue
+            # A monitored Season 0 special is wanted: Sonarr leaves specials
+            # unmonitored unless someone asked for them (Jellyseerr's Specials
+            # season, a season-linked special, or by hand). Keep its title —
+            # scene releases usually name a special by title, not S00Exx.
+            if int(season) == 0:
+                special_titles[ekey] = ep.get("title") or ""
             if not air:
                 if air_anchor is None:
                     air_anchor = _EPOCH_ISO
@@ -518,6 +534,7 @@ async def resync_one_series(cfg: Config, state: State, sid: str) -> bool:
         await state.set_tv_air(item_id, air_anchor, next_air)
         await state.set_monitored_keys(item_id, wanted_keys)
         await state.set_episode_air_years(item_id, episode_years)
+        await state.set_special_titles(item_id, special_titles)
         await state.set_alt_titles(item_id, _alt_titles(s))
         await state.set_quality_priority(
             item_id,
@@ -643,12 +660,17 @@ async def fetch_series_item(cfg: Config, series_id: str) -> Optional[dict]:
         target_dir_fs = arr_to_fs(arr_path, cfg.path_translate)
 
         episode_years: dict[str, int] = {}
+        special_titles: dict[str, str] = {}
         rep = await http.get(f"{url}/api/v3/episode", params={"seriesId": series_id}, headers=h)
         if rep.status_code == 200:
             for ep in rep.json():
                 season, epnum = ep.get("seasonNumber"), ep.get("episodeNumber")
                 air = ep.get("airDateUtc")
-                if season is None or epnum is None or not air or not air[:4].isdigit():
+                if season is None or epnum is None:
+                    continue
+                if int(season) == 0:
+                    special_titles[f"S00E{int(epnum):02d}"] = ep.get("title") or ""
+                if not air or not air[:4].isdigit():
                     continue
                 episode_years[f"S{int(season):02d}E{int(epnum):02d}"] = int(air[:4])
 
@@ -659,6 +681,7 @@ async def fetch_series_item(cfg: Config, series_id: str) -> Optional[dict]:
         "alt_titles": _alt_titles(s),
         "year": s.get("year"), "target_dir_fs": target_dir_fs,
         "episode_air_years": episode_years,
+        "special_titles": special_titles,
         "quality_priority": named_priority if named_priority is not None
         else (profiles_by_id.get(s.get("qualityProfileId")) or []),
     }
@@ -756,6 +779,74 @@ async def auto_approve_requests(cfg: Config, http: httpx.AsyncClient) -> dict:
     return {"approved": approved, "left_pending": left_pending}
 
 
+async def link_season_specials(
+    cfg: Config, state: State, http: httpx.AsyncClient, item_id: str, seasons: set[int]
+) -> list[str]:
+    """Monitor in Sonarr the Season 0 specials that belong to the requested
+    `seasons` (match.specials_with_season), so the normal sync then wants and
+    grabs them. Each special is linked once (state.linked_specials): one the
+    user unmonitors afterwards is left alone. Specials already on disk or
+    already monitored are skipped. Returns the keys newly monitored."""
+    prefix, _, sid = item_id.partition(":")
+    seasons = {s for s in seasons if s and s > 0}
+    if prefix != "sonarr" or not sid.isdigit() or not seasons or not cfg.sonarr.api_key:
+        return []
+    base = cfg.sonarr.url.rstrip("/")
+    h = {"X-Api-Key": cfg.sonarr.api_key}
+    r = await http.get(f"{base}/api/v3/episode", params={"seriesId": sid}, headers=h)
+    if r.status_code != 200:
+        log.warning("specials: episode fetch for %s -> %s", item_id, r.status_code)
+        return []
+    eps = r.json()
+    starts: dict[int, str] = {}
+    for e in eps:
+        sn, air = e.get("seasonNumber"), (e.get("airDate") or "")
+        if isinstance(sn, int) and sn > 0 and air and (sn not in starts or air < starts[sn]):
+            starts[sn] = air
+    done = await state.get_linked_specials(item_id)
+    ids: list[int] = []
+    keys: list[str] = []
+    for e in eps:
+        if e.get("seasonNumber") != 0 or e.get("hasFile") or e.get("monitored"):
+            continue
+        key = f"S00E{int(e.get('episodeNumber') or 0):02d}"
+        if key in done or special_season_for(e, starts) not in seasons:
+            continue
+        ids.append(e["id"])
+        keys.append(key)
+    if not ids:
+        return []
+    m = await http.put(
+        f"{base}/api/v3/episode/monitor", json={"episodeIds": ids, "monitored": True}, headers=h
+    )
+    if m.status_code not in (200, 202):
+        log.warning("specials: monitor %s %s -> %s %s", item_id, keys, m.status_code, _truncate(m.text))
+        return []
+    await state.add_linked_specials(item_id, keys)
+    log.info("specials: %s — monitored %s (linked to requested season(s) %s)",
+             item_id, ",".join(keys), ",".join(map(str, sorted(seasons))))
+    return keys
+
+
+def _since_epoch(day: str) -> int:
+    """'YYYY-MM-DD' -> epoch seconds (UTC midnight); 0 when empty/invalid."""
+    try:
+        return int(datetime.strptime(day.strip(), "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
+    except (ValueError, AttributeError):
+        return 0
+
+
+def _request_ts(req: dict) -> int:
+    """A Jellyseerr request's createdAt as epoch seconds (0 if missing)."""
+    created = req.get("createdAt")
+    if not created:
+        return 0
+    try:
+        return int(datetime.fromisoformat(created).timestamp())
+    except ValueError:
+        return 0
+
+
 async def _sync_jellyseerr(cfg: Config, state: State, http: httpx.AsyncClient) -> dict:
     """Stamp each tracked_item with its Jellyseerr request status (when active).
 
@@ -798,6 +889,10 @@ async def _sync_jellyseerr(cfg: Config, state: State, http: httpx.AsyncClient) -
     # silently hiding the new request from the "search a freshly-requested item
     # immediately" fast path behind the item's oldest season's age instead.
     request_created_at: dict[str, int] = {}
+    # Seasons whose Season 0 specials should come along (match.specials_with_season).
+    specials_on = cfg.match.specials_with_season
+    specials_since = _since_epoch(cfg.match.specials_with_season_since)
+    link_seasons: dict[str, set[int]] = {}
     for status in js.active_statuses:
         seen_in_status = 0
         skip = 0
@@ -855,6 +950,8 @@ async def _sync_jellyseerr(cfg: Config, state: State, http: httpx.AsyncClient) -
                             if s.get("seasonNumber") is not None
                         }
                         requested_seasons.setdefault(item_id, set()).update(nums)
+                        if specials_on and _request_ts(req) >= specials_since:
+                            link_seasons.setdefault(item_id, set()).update(nums)
                     # Stamp the request's createdAt so age-based back-off has
                     # a reference timestamp. Jellyseerr returns ISO Z strings.
                     created = req.get("createdAt")
@@ -879,6 +976,13 @@ async def _sync_jellyseerr(cfg: Config, state: State, http: httpx.AsyncClient) -
         await state.set_requested_seasons(item_id, sorted(seasons))
     for item_id, ts in request_created_at.items():
         await state.set_request_created_at(item_id, ts)
+    for item_id, nums in link_seasons.items():
+        try:
+            if await link_season_specials(cfg, state, http, item_id, nums):
+                # Pick the newly monitored specials up now, not at the next sync.
+                await resync_one_series(cfg, state, item_id.partition(":")[2])
+        except Exception:
+            log.exception("specials: linking for %s failed", item_id)
 
     log.info(
         "jellyseerr sync: per-status=%s matched=%d unmatched=%d",
