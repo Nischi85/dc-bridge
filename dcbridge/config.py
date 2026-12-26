@@ -223,7 +223,6 @@ class AlertingCfg(BaseModel):
     # genuine problem while filtering out every ordinary big download's
     # first few seconds.
     rargate_stuck_min_minutes: float = 30.0
-    webhook_url: str = ""  # reserved for method="webhook"
 
 
 class LoggingCfg(BaseModel):
@@ -276,11 +275,11 @@ class MatchCfg(BaseModel):
     anchored TV title, movie-vs-TV reject) are deliberately NOT configurable —
     they encode correctness, not taste, and loosening them re-opens wrong-grab
     bugs. The knobs here have a legitimate spread of user preference."""
-    # Deprecated, no effect: a Season 0 special is grabbed when it is monitored
-    # in Sonarr and either the series has an active Jellyseerr request (e.g. its
-    # Specials season) or the bridge linked it to a requested season (below;
-    # those are searched even after the request completes). Kept so old configs load.
-    grab_specials: bool = False
+    # A Season 0 special is grabbed when it is monitored in Sonarr and either the
+    # series has an active Jellyseerr request (e.g. its Specials season) or the
+    # bridge linked it to a requested season (below; those are searched even
+    # after the request completes). The old grab_specials key is gone; configs
+    # that still set it load fine (unknown keys are ignored).
     # Requesting a season in Jellyseerr also monitors (and so grabs) the Season 0
     # specials that belong to it, by Sonarr's placement fields or air date
     # (helpers.special_season_for). Only requests created on/after

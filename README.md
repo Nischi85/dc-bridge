@@ -51,8 +51,9 @@ because it's about matching *correctly*, not taste.
   are rejected by name.
 - **Directory-only search** — every hub search asks for directories only, and
   each release is queued as a whole folder; loose file hits are never used.
-- **Match preferences** (`match:`) — `grab_specials` (include Season 0
-  specials/OVAs, default off), `year_tolerance` (how far a movie's year, or a
+- **Match preferences** (`match:`) — `specials_with_season` (requesting a
+  season also grabs the Season 0 specials that belong to it, default on),
+  `year_tolerance` (how far a movie's year, or a
   TV release's year if it carries one, may differ from the request/episode's
   broadcast year, default ±1), `movie_release_offset_days` (wait this many
   days after a movie's release date before searching), `loose_trailing_s`
